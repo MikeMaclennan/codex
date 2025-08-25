@@ -31,6 +31,8 @@ pub struct SessionMeta {
     pub id: Uuid,
     pub timestamp: String,
     pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -114,6 +116,7 @@ impl RolloutRecorder {
                 timestamp,
                 id: session_id,
                 instructions,
+                cwd: Some(cwd.display().to_string()),
             }),
             cwd,
         ));

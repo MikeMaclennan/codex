@@ -83,6 +83,7 @@ tui-markdown = "0.3.3"
 unicode-segmentation = "1.12.0"
 unicode-width = "0.1"
 uuid = "1"
+time = { version = "0.3", features = ["macros", "formatting", "parsing"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

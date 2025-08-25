@@ -58,6 +58,15 @@ pub struct Cli {
     #[arg(long = "search", default_value_t = false)]
     pub web_search: bool,
 
+    /// Resume a previous session.
+    ///
+    /// Values:
+    ///   - "select" (or provide no value) to choose from matching sessions interactively
+    ///   - "latest" to automatically resume the newest matching session for the current cwd
+    ///   - an absolute or relative path to a rollout .jsonl file under ~/.codex/sessions
+    #[arg(long = "resume", value_name = "MODE|PATH", num_args = 0..=1, default_missing_value = "select")]
+    pub resume: Option<String>,
+
     #[clap(skip)]
     pub config_overrides: CliConfigOverrides,
 }
