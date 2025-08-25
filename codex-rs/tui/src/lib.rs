@@ -57,6 +57,10 @@ mod transcript_app;
 mod tui;
 mod user_approval_widget;
 
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+
 // Internal vt100-based replay tests live as a separate source file to keep them
 // close to the widget code. Include them in unit tests.
 #[cfg(test)]
@@ -155,6 +159,24 @@ pub async fn run_main(
             }
         }
     };
+
+    // Handle --resume behavior prior to launching the TUI.
+    if let Some(resume_arg) = &cli.resume {
+        match resolve_resume_path(resume_arg, &config) {
+            Ok(Some(path)) => {
+                config.experimental_resume = Some(path);
+            }
+            Ok(None) => {
+                // No matching session found; continue without resume.
+            }
+            Err(err) => {
+                #[allow(clippy::print_stderr)]
+                {
+                    eprintln!("Error resolving --resume: {err}");
+                }
+            }
+        }
+    }
 
     // we load config.toml here to determine project state.
     #[allow(clippy::print_stderr)]
@@ -347,6 +369,157 @@ fn restore() {
             "failed to restore terminal. Run `reset` or restart your terminal to recover: {err}"
         );
     }
+}
+
+/// Resolve a resume path based on `--resume` argument and current config.
+/// - "latest": pick newest session whose meta.cwd matches current cwd (or git root)
+/// - "select": list matching sessions and prompt for a choice via stdin
+/// - otherwise: treat as explicit path
+fn resolve_resume_path(arg: &str, config: &Config) -> std::io::Result<Option<PathBuf>> {
+    // Normalize argument casing
+    let arg_lc = arg.trim().to_ascii_lowercase();
+    if arg_lc != "latest" && arg_lc != "select" {
+        let p = Path::new(arg);
+        if p.is_absolute() {
+            return Ok(Some(p.to_path_buf()));
+        }
+        // Resolve relative to codex_home/sessions when not absolute
+        let candidate = config.codex_home.join("sessions").join(arg);
+        return Ok(Some(candidate));
+    }
+
+    let sessions_root = config.codex_home.join("sessions");
+    // Filter files by matching cwd in meta
+    let target_cwd = std::fs::canonicalize(&config.cwd).unwrap_or(config.cwd.clone());
+    let mut filtered: Vec<(PathBuf, time::OffsetDateTime)> = Vec::new();
+    for p in matches_by_cwd(&sessions_root, &target_cwd)? {
+        // parse timestamp from filename rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl
+        if let Some(ts) = parse_timestamp_from_rollout_filename(&p) {
+            filtered.push((p, ts));
+        }
+    }
+    // Sort newest first
+    filtered.sort_by(|a, b| b.1.cmp(&a.1));
+
+    if filtered.is_empty() {
+        return Ok(None);
+    }
+
+    if arg_lc == "latest" {
+        return Ok(Some(filtered[0].0.clone()));
+    }
+
+    // Interactive select: print options and read stdin
+    #[allow(clippy::print_stderr)]
+    {
+        eprintln!("Select a session to resume:");
+    }
+    for (idx, (p, ts)) in filtered.iter().enumerate() {
+        let ts_str = ts.format(&time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]"))
+            .unwrap_or_else(|_| "unknown".to_string());
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("?");
+        let rel = p.strip_prefix(&sessions_root).unwrap_or(p);
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!("  [{}] {}  ({})", idx + 1, ts_str, rel.display());
+        }
+    }
+    #[allow(clippy::print_stderr)]
+    {
+        eprintln!("Enter number (or blank to cancel): ");
+    }
+    let mut input = String::new();
+    let _ = std::io::stdin().read_line(&mut input);
+    let choice = input.trim();
+    if choice.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(n) = choice.parse::<usize>() {
+        if n >= 1 && n <= filtered.len() {
+            return Ok(Some(filtered[n - 1].0.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn read_dir_sorted(path: &Path) -> std::io::Result<Vec<std::io::Result<std::fs::DirEntry>>> {
+    let mut entries: Vec<_> = std::fs::read_dir(path)?.collect();
+    entries.sort_by(|a, b| match (a, b) {
+        (Ok(a), Ok(b)) => a.file_name().cmp(&b.file_name()),
+        _ => std::cmp::Ordering::Equal,
+    });
+    Ok(entries)
+}
+
+fn parse_timestamp_from_rollout_filename(p: &Path) -> Option<time::OffsetDateTime> {
+    let name = p.file_name()?.to_str()?;
+    // rollout-YYYY-MM-DDThh-mm-ss-UUID.jsonl
+    let date_part = name.strip_prefix("rollout-")?.splitn(2, '-').next()?; // not sufficient if we split; better split before last '-' UUID
+    // Safer: remove prefix and suffix, then split by '-' expecting at least 6 components for timestamp
+    let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let parts: Vec<&str> = stem.split('-').collect();
+    if parts.len() < 7 { // YYYY MM DD hh mm ss uuid
+        return None;
+    }
+    let ts_str = format!(
+        "{}-{}-{}T{}-{}-{}",
+        parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+    );
+    let fmt: &[time::format_description::FormatItem] = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]-[minute]-[second]"
+    );
+    time::OffsetDateTime::parse(&ts_str, fmt).ok()
+}
+
+/// Walk sessions and return paths whose first-line meta contains cwd equal to target_cwd.
+fn matches_by_cwd(sessions_root: &Path, target_cwd: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    if !sessions_root.exists() {
+        return Ok(out);
+    }
+    let mut stack: Vec<PathBuf> = vec![sessions_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("rollout-") && s.ends_with(".jsonl")) {
+                continue;
+            }
+            if let Some(cwd) = read_session_meta_cwd(&path)? {
+                let cwd_path = std::path::PathBuf::from(cwd);
+                if std::fs::canonicalize(&cwd_path).unwrap_or(cwd_path) == target_cwd {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_session_meta_cwd(path: &Path) -> std::io::Result<Option<String>> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut first_line = String::new();
+    let _ = reader.read_line(&mut first_line)?;
+    if first_line.trim().is_empty() {
+        return Ok(None);
+    }
+    let v: serde_json::Value = match serde_json::from_str(&first_line) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let cwd = v
+        .get("meta")
+        .and_then(|m| m.get("cwd"))
+        .or_else(|| v.get("cwd"))
+        .and_then(|c| c.as_str())
+        .map(|s| s.to_string());
+    Ok(cwd)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
